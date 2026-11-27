@@ -260,7 +260,9 @@ function getAssignmentMeta(asg) {
     shuffleQuestions: false,
     hideAnswersUntilGraded: false,
     proctorEnabled: false, // camera + AI + fullscreen lock
-    maxViolations: 3 // auto-submit after N leaves (0 = warn only)
+    maxViolations: 3, // auto-submit after N leaves (0 = warn only)
+    lockAfterDue: false, // block new submissions after the (effective) due date
+    extensions: {} // { [studentId]: 'YYYY-MM-DD' } personal deadlines
   };
   if (!asg || typeof asg.rubric !== 'string') {
     return defaults;
@@ -287,7 +289,12 @@ function getAssignmentMeta(asg) {
         maxViolations:
           parsed.maxViolations !== undefined && parsed.maxViolations !== null
             ? Math.max(0, Number(parsed.maxViolations) || 0)
-            : 3
+            : 3,
+        lockAfterDue: Boolean(parsed.lockAfterDue),
+        extensions:
+          parsed.extensions && typeof parsed.extensions === 'object' && !Array.isArray(parsed.extensions)
+            ? parsed.extensions
+            : {}
       };
     } catch {
       return defaults;
@@ -336,6 +343,47 @@ function getOrderedQuestionsForStudent(questions, studentCode, assignmentId, sho
     [blocks[i], blocks[j]] = [blocks[j], blocks[i]];
   }
   return blocks.flatMap((b) => b.items);
+}
+
+// Local calendar date helpers (deadlines are whole days in Vietnam time)
+function localTodayIso() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addDaysIso(baseIso, days) {
+  const d = new Date(`${baseIso || localTodayIso()}T00:00:00`);
+  d.setDate(d.getDate() + days);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatDateVi(iso) {
+  if (!iso) return '';
+  const [y, m, d] = String(iso).split('-');
+  return `${d}/${m}/${y}`;
+}
+
+// Personal deadline (extension) wins over the class deadline
+function getEffectiveDueDate(asg, studentId) {
+  if (!asg) return null;
+  const ext = getAssignmentMeta(asg).extensions?.[studentId];
+  return ext || asg.due_date || null;
+}
+
+// "Khóa nộp khi quá hạn": closed once today is after the effective deadline
+function isAssignmentClosedFor(asg, studentId) {
+  const meta = getAssignmentMeta(asg);
+  if (!meta.lockAfterDue) return false;
+  const due = getEffectiveDueDate(asg, studentId);
+  return Boolean(due) && localTodayIso() > due;
+}
+
+// Replace the __SC_META__ JSON inside a rubric (JSON may contain nested objects)
+function replaceMetaInRubric(rubric, meta) {
+  const tag = `__SC_META__:${JSON.stringify(meta)}`;
+  const raw = typeof rubric === 'string' ? rubric : '';
+  const re = /__SC_META__:\{.*?\}(?=\n|$)/;
+  return re.test(raw) ? raw.replace(re, tag) : `${tag}\n${raw}`;
 }
 
 function getCleanRubricText(asg) {
@@ -3928,6 +3976,208 @@ function TeacherPreviewModal({ preview, onClose }) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Teacher: extend / change deadline for the whole class or selected students
+// ---------------------------------------------------------------------------
+function ExtendDeadlineModal({ asg, classStudents, submittedIds, onClose, onSave }) {
+  const meta = getAssignmentMeta(asg);
+  const today = localTodayIso();
+  const base = asg.due_date && asg.due_date > today ? asg.due_date : today;
+  const [mode, setMode] = useState('all');
+  const [newDue, setNewDue] = useState(addDaysIso(base, 3));
+  const [noDeadline, setNoDeadline] = useState(false);
+  const [lockAfterDue, setLockAfterDue] = useState(meta.lockAfterDue);
+  const [extensions, setExtensions] = useState({ ...(meta.extensions || {}) });
+  const [picked, setPicked] = useState(() =>
+    classStudents.filter((st) => !submittedIds.has(st.id) && meta.extensions?.[st.id]).map((st) => st.id)
+  );
+  const [announce, setAnnounce] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const sorted = [...classStudents].sort((a, b) => {
+    const sa = submittedIds.has(a.id) ? 1 : 0;
+    const sb = submittedIds.has(b.id) ? 1 : 0;
+    return sa - sb || String(a.student_code).localeCompare(String(b.student_code));
+  });
+  const togglePick = (id) => setPicked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const nameOf = (id) => classStudents.find((st) => st.id === id)?.full_name || 'Học sinh';
+
+  const save = async () => {
+    setSaving(true);
+    let payload;
+    if (mode === 'all') {
+      const due = noDeadline ? null : newDue;
+      payload = {
+        dueDate: due,
+        lockAfterDue,
+        extensions,
+        notifyIds: announce ? classStudents.filter((st) => !submittedIds.has(st.id)).map((st) => st.id) : [],
+        message: due
+          ? `⏰ Cô đã gia hạn bài "${asg.title}" đến hết ngày ${formatDateVi(due)}. Em nhớ hoàn thành nhé!`
+          : `⏰ Bài "${asg.title}" đã được mở lại, không giới hạn hạn nộp.`
+      };
+    } else {
+      const next = { ...extensions };
+      picked.forEach((id) => {
+        next[id] = newDue;
+      });
+      payload = {
+        dueDate: asg.due_date,
+        lockAfterDue,
+        extensions: next,
+        notifyIds: announce ? picked : [],
+        message: `⏰ Cô gia hạn riêng cho em bài "${asg.title}" đến hết ngày ${formatDateVi(newDue)}.`
+      };
+    }
+    await onSave(payload);
+    setSaving(false);
+  };
+
+  return (
+    <div className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl max-h-[92vh] overflow-y-auto space-y-4">
+        <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-3">
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">⏰ Gia hạn: {asg.title}</h2>
+            <p className="text-xs text-slate-500">
+              Hạn hiện tại: <strong>{asg.due_date ? formatDateVi(asg.due_date) : 'Không giới hạn'}</strong>
+              {meta.lockAfterDue ? ' • đang khóa nộp khi quá hạn' : ' • quá hạn vẫn nộp được'}
+            </p>
+          </div>
+          <button onClick={onClose} className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="inline-flex rounded-xl bg-slate-100 p-1 text-sm w-full">
+          {[
+            ['all', 'Cả lớp'],
+            ['some', 'Riêng vài học sinh']
+          ].map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setMode(k)}
+              className={`flex-1 py-1.5 rounded-lg font-bold ${mode === k ? 'bg-white text-pink-700 shadow-sm' : 'text-slate-600'}`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="space-y-2">
+          <label className="text-xs font-bold text-slate-700">Hạn mới (hết ngày)</label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="date"
+              value={newDue}
+              min={today}
+              disabled={mode === 'all' && noDeadline}
+              onChange={(e) => e.target.value && setNewDue(e.target.value)}
+              className="px-3 py-2 text-sm border border-slate-300 rounded-xl disabled:opacity-50"
+            />
+            {[1, 3, 7].map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => {
+                  setNoDeadline(false);
+                  setNewDue(addDaysIso(base, n));
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-xs font-bold"
+              >
+                +{n} ngày
+              </button>
+            ))}
+          </div>
+          {mode === 'all' && (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer">
+              <input type="checkbox" checked={noDeadline} onChange={(e) => setNoDeadline(e.target.checked)} className="rounded" />
+              <span>Bỏ hạn nộp (mở không giới hạn)</span>
+            </label>
+          )}
+        </div>
+
+        {mode === 'some' && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-bold text-slate-700">Chọn học sinh được gia hạn ({picked.length})</div>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
+              {sorted.map((st) => {
+                const done = submittedIds.has(st.id);
+                return (
+                  <label key={st.id} className={`flex items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer ${done ? 'opacity-60' : ''}`}>
+                    <span className="flex items-center gap-2">
+                      <input type="checkbox" checked={picked.includes(st.id)} onChange={() => togglePick(st.id)} className="rounded text-pink-600" />
+                      <span className="font-semibold text-slate-900">{st.full_name}</span>
+                      <span className="font-mono text-pink-600">{st.student_code}</span>
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {done ? '✓ Đã nộp' : extensions[st.id] ? `Đang gia hạn đến ${formatDateVi(extensions[st.id])}` : 'Chưa nộp'}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {Object.keys(extensions).length > 0 && (
+          <div className="space-y-1">
+            <div className="text-xs font-bold text-slate-700">Đang gia hạn riêng</div>
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(extensions).map(([id, d]) => (
+                <span key={id} className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-50 border border-violet-200 text-[11px] text-violet-800">
+                  {nameOf(id)}: {formatDateVi(d)}
+                  <button
+                    type="button"
+                    title="Bỏ gia hạn riêng"
+                    onClick={() =>
+                      setExtensions((prev) => {
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      })
+                    }
+                    className="text-violet-400 hover:text-rose-600"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-1.5 pt-1 border-t border-slate-100">
+          <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+            <input type="checkbox" checked={lockAfterDue} onChange={(e) => setLockAfterDue(e.target.checked)} className="rounded text-pink-600" />
+            <span>🔒 Khóa nộp bài khi quá hạn</span>
+          </label>
+          <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+            <input type="checkbox" checked={announce} onChange={(e) => setAnnounce(e.target.checked)} className="rounded text-pink-600" />
+            <span>Gửi thông báo cho học sinh {mode === 'all' ? '(các em chưa nộp)' : 'được chọn'}</span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          onClick={save}
+          disabled={saving || (mode === 'some' && picked.length === 0)}
+          className="w-full py-3 rounded-xl bg-pink-600 hover:bg-pink-700 disabled:opacity-50 text-white font-bold text-sm"
+        >
+          {saving
+            ? 'Đang lưu...'
+            : mode === 'all'
+            ? noDeadline
+              ? 'Mở bài không giới hạn hạn nộp'
+              : `Gia hạn cả lớp đến ${formatDateVi(newDue)}`
+            : `Gia hạn ${picked.length} học sinh đến ${formatDateVi(newDue)}`}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function TrendLineChart({ points, labelKey = 'label', valueKey = 'score', color = '#ec4899' }) {
   if (!points || points.length === 0) {
     return (
@@ -4100,6 +4350,7 @@ export default function App() {
   const [asgHideAnswersOnExam, setAsgHideAnswersOnExam] = useState(false);
   const [asgProctor, setAsgProctor] = useState(false);
   const [asgMaxViolations, setAsgMaxViolations] = useState('3');
+  const [asgLockAfterDue, setAsgLockAfterDue] = useState(false);
   const [asgAnswerKey, setAsgAnswerKey] = useState('');
   const [asgRubric, setAsgRubric] = useState('');
   const [sourceFile, setSourceFile] = useState(null);
@@ -4140,6 +4391,7 @@ export default function App() {
   const submitRef = useRef(null);
   const [teacherPreview, setTeacherPreview] = useState(null);
   const [proctorReview, setProctorReview] = useState(null);
+  const [deadlineAsg, setDeadlineAsg] = useState(null);
   const [stuInteractiveAnswers, setStuInteractiveAnswers] = useState({});
   const [stuAnswerInput, setStuAnswerInput] = useState('');
   const [stuPdfFile, setStuPdfFile] = useState(null);
@@ -4910,7 +5162,9 @@ export default function App() {
         shuffleQuestions: asgType === 'exam' ? Boolean(asgShuffleQuestions) : false,
         hideAnswersUntilGraded: asgType === 'exam' ? Boolean(asgHideAnswersOnExam) : false,
         proctorEnabled: Boolean(asgProctor),
-        maxViolations: Math.max(0, Number(asgMaxViolations) || 0)
+        maxViolations: Math.max(0, Number(asgMaxViolations) || 0),
+        lockAfterDue: Boolean(asgLockAfterDue),
+        extensions: {}
       };
 
       const metaTag = `__SC_META__:${JSON.stringify(metaPayload)}`;
@@ -4980,17 +5234,39 @@ export default function App() {
   const handlePatchAssignmentMeta = async (asg, patch, successMsg) => {
     if (!supabase || !asg) return;
     const nextMeta = { ...getAssignmentMeta(asg), ...patch };
-    const nextMetaTag = `__SC_META__:${JSON.stringify(nextMeta)}`;
-    const rawRubric = typeof asg.rubric === 'string' ? asg.rubric : '';
-    const updatedRubric = rawRubric.match(/__SC_META__:\{.*?\}/)
-      ? rawRubric.replace(/__SC_META__:\{.*?\}/, nextMetaTag)
-      : `${nextMetaTag}\n${rawRubric}`;
+    const updatedRubric = replaceMetaInRubric(asg.rubric, nextMeta);
     const { error } = await supabase.from('assignments').update({ rubric: updatedRubric }).eq('id', asg.id);
     if (error) notify('Lỗi cập nhật đề: ' + error.message, 'error');
     else {
       notify(successMsg);
       fetchAllData();
     }
+  };
+
+  // Gia hạn / đổi hạn nộp (cả lớp hoặc riêng từng học sinh) + thông báo cho học sinh
+  const handleSaveDeadline = async (asg, { dueDate, lockAfterDue, extensions, notifyIds, message }) => {
+    if (!supabase || !asg) return false;
+    const nextMeta = { ...getAssignmentMeta(asg), lockAfterDue, extensions };
+    const { error } = await supabase
+      .from('assignments')
+      .update({ due_date: dueDate || null, rubric: replaceMetaInRubric(asg.rubric, nextMeta) })
+      .eq('id', asg.id);
+    if (error) {
+      notify('Lỗi cập nhật hạn nộp: ' + error.message, 'error');
+      return false;
+    }
+    if (message && notifyIds.length > 0) {
+      await supabase
+        .from('announcements')
+        .insert(notifyIds.map((id) => ({ target_student_id: id, message })));
+    }
+    notify(
+      notifyIds.length > 0 && message
+        ? `Đã cập nhật hạn nộp & báo cho ${notifyIds.length} học sinh!`
+        : 'Đã cập nhật hạn nộp!'
+    );
+    fetchAllData();
+    return true;
   };
 
   // Mở khóa / Khóa lại đáp án chi tiết của bài kiểm tra
@@ -5001,12 +5277,7 @@ export default function App() {
       ...currentMeta,
       hideAnswersUntilGraded: !currentMeta.hideAnswersUntilGraded
     };
-    const nextMetaTag = `__SC_META__:${JSON.stringify(nextMeta)}`;
-    const rawRubric = typeof asg.rubric === 'string' ? asg.rubric : '';
-    const updatedRubric = rawRubric.match(/__SC_META__:\{.*?\}/)
-      ? rawRubric.replace(/__SC_META__:\{.*?\}/, nextMetaTag)
-      : `${nextMetaTag}
-${rawRubric}`;
+    const updatedRubric = replaceMetaInRubric(asg.rubric, nextMeta);
 
     const { error } = await supabase
       .from('assignments')
@@ -5338,8 +5609,8 @@ ${rawRubric}`;
     );
 
     const urgentTasks = [...remedialTasks, ...classTasks].filter((t) => {
-      if (subByAsg[t.id]) return false;
-      const info = getDeadlineBadgeInfo(t.due_date);
+      if (subByAsg[t.id] || isAssignmentClosedFor(t, currentStudent.id)) return false;
+      const info = getDeadlineBadgeInfo(getEffectiveDueDate(t, currentStudent.id));
       return info && info.urgent;
     });
 
@@ -5411,6 +5682,20 @@ ${rawRubric}`;
     }
 
     setIsRetryingPractice(Boolean(existingSub && forceRetry && canRetryMore));
+
+    if (!existingSub && isAssignmentClosedFor(task, currentStudent.id)) {
+      let startedBefore = false;
+      try {
+        startedBefore = Boolean(localStorage.getItem(`sc_draft_${currentStudent.student_code}_${task.id}`));
+      } catch {
+        startedBefore = false;
+      }
+      if (!startedBefore) {
+        setSubmittingAsg(null);
+        notify('Bài này đã hết hạn nộp. Em nhắn cô Hà nếu cần gia hạn nhé!', 'error');
+        return;
+      }
+    }
 
     const draftKey = `sc_draft_${currentStudent.student_code}_${task.id}`;
     try {
@@ -7867,6 +8152,15 @@ ${rawRubric}`;
                         <option value="0">Chỉ cảnh báo, không thu bài</option>
                       </select>
                     )}
+                    <label className="inline-flex items-center gap-2 font-semibold text-slate-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={asgLockAfterDue}
+                        onChange={(e) => setAsgLockAfterDue(e.target.checked)}
+                        className="rounded border-slate-400 text-pink-600 focus:ring-pink-500"
+                      />
+                      <span>🔒 Khóa nộp bài khi quá hạn (gia hạn được sau)</span>
+                    </label>
                   </div>
                 </div>
 
@@ -8222,8 +8516,14 @@ ${rawRubric}`;
                         </div>
                         <h3 className="font-bold text-slate-900 mt-1.5">{a.title}</h3>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Chuyên đề: <strong>{a.topic || 'Tổng hợp'}</strong> • Hạn: {a.due_date || 'Mở'} •{' '}
+                          Chuyên đề: <strong>{a.topic || 'Tổng hợp'}</strong> • Hạn: {a.due_date ? formatDateVi(a.due_date) : 'Mở'}
+                          {meta.lockAfterDue ? ' 🔒' : ''} •{' '}
                           <strong className="text-pink-600">{subCount} bài nộp</strong>
+                          {Object.keys(meta.extensions || {}).length > 0 && (
+                            <span className="ml-1 text-violet-700 font-semibold">
+                              • {Object.keys(meta.extensions).length} HS gia hạn riêng
+                            </span>
+                          )}
                         </p>
                       </div>
 
@@ -8282,6 +8582,14 @@ ${rawRubric}`;
                               <span>Chấm lại</span>
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setDeadlineAsg(a)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 font-semibold"
+                          >
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>Gia hạn</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() =>
@@ -8635,6 +8943,27 @@ ${rawRubric}`;
             </div>
           )}
         </main>
+      )}
+
+      {/* MODAL GIA HẠN / ĐỔI HẠN NỘP */}
+      {deadlineAsg && (
+        <ExtendDeadlineModal
+          key={deadlineAsg.id}
+          asg={deadlineAsg}
+          classStudents={students.filter(
+            (st) =>
+              (deadlineAsg.is_remedial
+                ? st.id === deadlineAsg.target_student_id
+                : !deadlineAsg.class_id || st.class_id === deadlineAsg.class_id) &&
+              (studentMetaMap[st.id]?.status || 'active') === 'active'
+          )}
+          submittedIds={new Set(submissions.filter((x) => x.assignment_id === deadlineAsg.id).map((x) => x.student_id))}
+          onClose={() => setDeadlineAsg(null)}
+          onSave={async (payload) => {
+            const ok = await handleSaveDeadline(deadlineAsg, payload);
+            if (ok) setDeadlineAsg(null);
+          }}
+        />
       )}
 
       {/* MODAL GIÁM SÁT TỪNG BÀI & GIÁO VIÊN LÀM THỬ ĐỀ */}
@@ -9449,7 +9778,7 @@ ${rawRubric}`;
                 <span>Cảnh báo hạn nộp bài tập ({studentPortalData.urgentTasks.length} bài cần hoàn thành gấp)</span>
               </div>
               {studentPortalData.urgentTasks.map((t) => {
-                const info = getDeadlineBadgeInfo(t.due_date);
+                const info = getDeadlineBadgeInfo(getEffectiveDueDate(t, currentStudent.id));
                 return (
                   <div key={t.id} className="text-xs text-rose-800 flex items-center justify-between">
                     <span>• <strong>{t.title}</strong> — {info?.label}</span>
@@ -9529,7 +9858,9 @@ ${rawRubric}`;
                   <div className="grid sm:grid-cols-2 gap-4">
                     {studentPortalData.remedialTasks.map((task) => {
                       const sub = studentPortalData.subByAsg[task.id];
-                      const deadlineInfo = !sub ? getDeadlineBadgeInfo(task.due_date) : null;
+                      const deadlineInfo = !sub
+                        ? getDeadlineBadgeInfo(getEffectiveDueDate(task, currentStudent.id))
+                        : null;
                       return (
                         <div
                           key={task.id}
@@ -9582,7 +9913,11 @@ ${rawRubric}`;
                   title: '📝 Cần làm',
                   list: studentPortalData.classTasks
                     .filter((t) => !studentPortalData.subByAsg[t.id])
-                    .sort((a, b) => String(a.due_date || '9999').localeCompare(String(b.due_date || '9999'))),
+                    .sort((a, b) =>
+                      String(getEffectiveDueDate(a, currentStudent.id) || '9999').localeCompare(
+                        String(getEffectiveDueDate(b, currentStudent.id) || '9999')
+                      )
+                    ),
                   empty: 'Em đã làm hết bài được giao rồi, giỏi quá! 🎉'
                 },
                 {
@@ -9612,14 +9947,20 @@ ${rawRubric}`;
                       Boolean(sub) &&
                       meta.assignmentType === 'practice' &&
                       (meta.maxAttempts === 0 || attemptCount < meta.maxAttempts);
-                    const deadlineInfo = !sub ? getDeadlineBadgeInfo(task.due_date) : null;
+                    const deadlineInfo = !sub
+                      ? getDeadlineBadgeInfo(getEffectiveDueDate(task, currentStudent.id))
+                      : null;
+                    const hasExtension = Boolean(meta.extensions?.[currentStudent.id]);
                     const hasDraft =
                       (!sub || canRetryMore) &&
                       Boolean(
                         localStorage.getItem(`sc_draft_${currentStudent.student_code}_${task.id}`)
                       );
 
-                    const accent = sub
+                    const isClosed = !sub && !hasDraft && isAssignmentClosedFor(task, currentStudent.id);
+                    const accent = isClosed
+                      ? 'bg-slate-300'
+                      : sub
                       ? sub.score !== null && sub.score !== undefined
                         ? 'bg-emerald-400'
                         : 'bg-sky-400'
@@ -9685,7 +10026,9 @@ ${rawRubric}`;
                                 : 'Đã nộp (Chờ giáo viên chấm)'}
                             </span>
                           ) : (
-                            <span className="text-xs text-amber-600 font-medium">Chưa nộp bài</span>
+                            <span className={`text-xs font-medium ${isClosed ? 'text-slate-500' : 'text-amber-600'}`}>
+                              {isClosed ? '🔒 Đã hết hạn nộp' : hasExtension ? '⏰ Cô đã gia hạn riêng cho em' : 'Chưa nộp bài'}
+                            </span>
                           )}
                           <div className="flex items-center gap-1.5">
                             {canRetryMore && (
@@ -9700,8 +10043,9 @@ ${rawRubric}`;
                             )}
                             <button
                               type="button"
+                              disabled={isClosed}
                               onClick={() => handleOpenStudentAssignment(task, false)}
-                              className={`px-3.5 py-1.5 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 ${
+                              className={`px-3.5 py-1.5 rounded-xl text-white text-xs font-semibold flex items-center gap-1.5 disabled:bg-slate-300 disabled:cursor-not-allowed ${
                                 sub
                                   ? 'bg-emerald-600 hover:bg-emerald-700'
                                   : 'bg-pink-600 hover:bg-pink-700'
