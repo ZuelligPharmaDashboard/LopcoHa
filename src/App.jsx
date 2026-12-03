@@ -3140,6 +3140,8 @@ function MistakeNotebookView({ student, assignments, mySubs, practiceData, onUpd
 // flags are only shown to the teacher.
 // ============================================================================
 const PROCTOR_SNAP_EVERY_MS = 30000;
+// Realtime: wait this long after the last change before reloading (one reload per burst)
+const RELOAD_DEBOUNCE_MS = 2500;
 const PROCTOR_DETECT_EVERY_MS = 6000;
 const PROCTOR_FLAG_SNAP_GAP_MS = 20000;
 const PROCTOR_RETENTION_DAYS = 30;
@@ -4421,29 +4423,59 @@ export default function App() {
     setTimeout(() => setToast(null), 4000);
   }, []);
 
+  // Refs keep fetchAllData stable. (v6 bug: depending on currentStudent re-created fetchAllData after
+  // every fetch -> the effect below re-ran -> endless full-database reload = huge Supabase egress.)
+  const currentStudentRef = useRef(currentStudent);
+  currentStudentRef.current = currentStudent;
+  const genSelectedClassIdRef = useRef(genSelectedClassId);
+  genSelectedClassIdRef.current = genSelectedClassId;
+  // Student devices only download their own scope; teacher downloads everything.
+  const scopeStudentId = role === 'student' && currentStudent ? currentStudent.id : null;
+  const scopeClassId = role === 'student' && currentStudent ? currentStudent.class_id || null : null;
+
   const fetchAllData = useCallback(async () => {
     if (!supabase) return;
     setLoading(true);
     try {
+      let stuQ = supabase.from('students').select('*').order('student_code', { ascending: true }).limit(5000);
+      let asgQ = supabase.from('assignments').select('*').order('created_at', { ascending: false }).limit(5000);
+      let subQ = supabase.from('submissions').select('*').order('submitted_at', { ascending: false }).limit(10000);
+      let annQ = supabase.from('announcements').select('*').order('created_at', { ascending: false }).limit(5000);
+      if (scopeStudentId) {
+        stuQ = scopeClassId ? stuQ.eq('class_id', scopeClassId) : stuQ.eq('id', scopeStudentId);
+        asgQ = asgQ.or(
+          scopeClassId
+            ? `class_id.is.null,class_id.eq.${scopeClassId},target_student_id.eq.${scopeStudentId}`
+            : `class_id.is.null,target_student_id.eq.${scopeStudentId}`
+        );
+        subQ = subQ.eq('student_id', scopeStudentId);
+        // Own rows (notices, practice) + shared rows with no student target for own class / no class
+        annQ = annQ.or(
+          scopeClassId
+            ? `target_student_id.eq.${scopeStudentId},and(target_student_id.is.null,class_id.is.null),and(target_student_id.is.null,class_id.eq.${scopeClassId})`
+            : `target_student_id.eq.${scopeStudentId},and(target_student_id.is.null,class_id.is.null)`
+        );
+      }
       const [clsRes, stuRes, asgRes, subRes, annRes] = await Promise.all([
         supabase.from('classes').select('*').order('created_at', { ascending: true }).limit(2000),
-        supabase.from('students').select('*').order('student_code', { ascending: true }).limit(5000),
-        supabase.from('assignments').select('*').order('created_at', { ascending: false }).limit(5000),
-        supabase.from('submissions').select('*').order('submitted_at', { ascending: false }).limit(10000),
-        supabase.from('announcements').select('*').order('created_at', { ascending: false }).limit(5000)
+        stuQ,
+        asgQ,
+        subQ,
+        annQ
       ]);
 
       if (clsRes.data) {
         setClasses(clsRes.data);
-        if (clsRes.data.length > 0 && !genSelectedClassId) {
+        if (clsRes.data.length > 0 && !genSelectedClassIdRef.current) {
           setGenSelectedClassId(clsRes.data[0].id);
         }
       }
       if (stuRes.data) {
         setStudents(stuRes.data);
-        if (currentStudent) {
-          const fresh = stuRes.data.find((s) => s.id === currentStudent.id);
-          if (fresh) setCurrentStudent(fresh);
+        const cur = currentStudentRef.current;
+        if (cur) {
+          const fresh = stuRes.data.find((s) => s.id === cur.id);
+          if (fresh && JSON.stringify(fresh) !== JSON.stringify(cur)) setCurrentStudent(fresh);
         }
       }
       if (asgRes.data) setAssignments(asgRes.data);
@@ -4498,28 +4530,42 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, [supabase, currentStudent, genSelectedClassId]);
+  }, [supabase, scopeStudentId, scopeClassId]);
 
   useEffect(() => {
     if (!supabase) return;
+    if (role === 'login') return; // nothing to load on the login screen
     fetchAllData();
 
+    // Coalesce bursts of changes (e.g. a whole class submitting) into one reload
+    let reloadTimer = null;
+    const scheduleReload = () => {
+      clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => fetchAllData(), RELOAD_DEBOUNCE_MS);
+    };
+    const subFilter = scopeStudentId ? { filter: `student_id=eq.${scopeStudentId}` } : {};
     const channel = supabase
-      .channel('smartclass-live-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'submissions' }, () => fetchAllData())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'assignments' }, () => fetchAllData())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'announcements' }, () => fetchAllData())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'students' }, () => fetchAllData())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'classes' }, () => fetchAllData())
+      .channel(`smartclass-live-sync-${scopeStudentId || 'teacher'}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'submissions', ...subFilter }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'assignments' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'announcements' }, (payload) => {
+        // Students ignore other students' private rows (practice history, personal notices)
+        const target = payload?.new?.target_student_id;
+        if (scopeStudentId && target && target !== scopeStudentId) return;
+        scheduleReload();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'students' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'classes' }, scheduleReload)
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') setRealtimeStatus('live');
         else setRealtimeStatus('connecting');
       });
 
     return () => {
+      clearTimeout(reloadTimer);
       supabase.removeChannel(channel);
     };
-  }, [supabase, fetchAllData]);
+  }, [supabase, fetchAllData, role, scopeStudentId]);
 
   // Persist one class-level metadata row (serialized per key, coalescing rapid edits)
   const flushClassMeta = useCallback(
