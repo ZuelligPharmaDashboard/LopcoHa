@@ -4443,10 +4443,11 @@ export default function App() {
       let annQ = supabase.from('announcements').select('*').order('created_at', { ascending: false }).limit(5000);
       if (scopeStudentId) {
         stuQ = scopeClassId ? stuQ.eq('class_id', scopeClassId) : stuQ.eq('id', scopeStudentId);
+        // Own remedial tasks + regular tasks for no class / own class (never other students' remedial)
         asgQ = asgQ.or(
           scopeClassId
-            ? `class_id.is.null,class_id.eq.${scopeClassId},target_student_id.eq.${scopeStudentId}`
-            : `class_id.is.null,target_student_id.eq.${scopeStudentId}`
+            ? `target_student_id.eq.${scopeStudentId},and(is_remedial.not.is.true,class_id.is.null),and(is_remedial.not.is.true,class_id.eq.${scopeClassId})`
+            : `target_student_id.eq.${scopeStudentId},and(is_remedial.not.is.true,class_id.is.null)`
         );
         subQ = subQ.eq('student_id', scopeStudentId);
         // Own rows (notices, practice) + shared rows with no student target for own class / no class
