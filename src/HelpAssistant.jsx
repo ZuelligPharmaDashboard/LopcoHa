@@ -128,6 +128,14 @@ const KB = [
       '• Em chỉ nên xem như tham khảo, AI có thể nhầm.'
   },
   {
+    id: 'scores',
+    q: 'Xem điểm trung bình, điểm của từng em ở đâu?',
+    keys: ['diem trung binh', 'diem tb', 'xem diem', 'diem cua', 'bang diem', 'diem tung em', 'diem ca lop', 'diem lop', 'diem hoc sinh', 'diem so'],
+    a:
+      'Xem điểm ở tab **3. Lớp học & Học sinh**: bảng "Theo dõi chi tiết" có cột **Điểm TB (Web • Vocab • Chấm tay)** cho từng em. Bấm **Deep-dive** để xem từng bài và sửa điểm, bấm **Copy PH** để lấy nhận xét gửi phụ huynh.\n' +
+      'Muốn xem theo lớp thì chọn lớp ở ô chọn lớp góc phải trước. Bảng điểm chung gộp 3 nguồn: bài làm trên web, điểm Vocab, điểm chấm tay.'
+  },
+  {
     id: 'attendance',
     q: 'Điểm danh & tính học phí?',
     keys: ['diem danh', 'hoc phi', 'thu tien', 'don gia', 'buoi hoc', 'vang mat', 'dong tien', 'tinh tien', 'bao hoc phi', 'phieu bao', 'phieu hoc phi', 'qr', 'chuyen khoan'],
@@ -188,6 +196,55 @@ const KB = [
   }
 ];
 
+// ===== AI nhỏ chạy ngay trong trình duyệt (WebLLM). Chỉ tải khi cô bật, không tốn API/egress Supabase. =====
+const WEBLLM_URL = 'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm';
+const AI_MODELS = [
+  { id: 'Qwen2.5-1.5B-Instruct-q4f16_1-MLC', label: 'Cân bằng (tải ~1 GB)' },
+  { id: 'Qwen2.5-0.5B-Instruct-q4f16_1-MLC', label: 'Nhẹ cho máy yếu (tải ~0,4 GB)' },
+  { id: 'Qwen2.5-3B-Instruct-q4f16_1-MLC', label: 'Thông minh hơn (tải ~2 GB, cần máy khoẻ)' }
+];
+let aiEngine = null;
+let aiEngineModel = null;
+
+async function aiSupported() {
+  try {
+    if (!navigator.gpu) return false;
+    return Boolean(await navigator.gpu.requestAdapter());
+  } catch {
+    return false;
+  }
+}
+
+async function aiLoad(modelId, onProgress) {
+  if (aiEngine && aiEngineModel === modelId) return aiEngine;
+  const webllm = await import(/* @vite-ignore */ WEBLLM_URL);
+  aiEngine = await webllm.CreateMLCEngine(modelId, { initProgressCallback: (x) => onProgress && onProgress(x) });
+  aiEngineModel = modelId;
+  return aiEngine;
+}
+
+// Sổ tay đưa cho AI: nội dung cố định của app + số liệu thật. AI KHÔNG được bịa ngoài phạm vi này.
+function buildHandbook(d) {
+  const { classes, students, assignments, submissions, studentMetaMap, stoppedClassIds } = d;
+  const active = (s) => (studentMetaMap[s.id]?.status || 'active') === 'active';
+  const lines = KB.map((e) => `- ${e.q} ${e.a.replace(/\*\*/g, '').replace(/\n/g, ' ')}${e.warn ? ' LƯU Ý: ' + e.warn.replace(/\*\*/g, '').replace(/\n/g, ' ') : ''}`);
+  const cls = classes.map((c) => {
+    const all = students.filter((s) => s.class_id === c.id);
+    return `${c.name}${stoppedClassIds.has(c.id) ? ' (đã dừng)' : ''}: ${all.filter(active).length} đang học/${all.length}`;
+  });
+  return (
+    'SỔ TAY APP:\n' + lines.join('\n').slice(0, 7000) +
+    `\nDỮ LIỆU HIỆN TẠI: ${classes.length} lớp (${cls.join('; ')}); ${students.length} học sinh; ${assignments.length} bài tập; ${submissions.length} lượt nộp.`
+  );
+}
+
+const AI_SYSTEM =
+  'Bạn là trợ lý của app quản lý lớp học "Lớp cô Hà", nói chuyện với cô Hà (giáo viên, không rành công nghệ). ' +
+  'XƯNG HÔ: bạn xưng "em", gọi người hỏi là "cô"; không dùng "tôi" hay "bạn"; không bảo cô "liên hệ giáo viên" vì cô chính là giáo viên. ' +
+  'QUY TẮC: (1) Chỉ trả lời dựa trên SỔ TAY và DỮ LIỆU bên dưới, bằng tiếng Việt, ngắn gọn dưới 6 câu, dễ hiểu. ' +
+  '(2) Không bịa nút, tab hay tính năng không có trong sổ tay. (3) Nếu sổ tay không có câu trả lời, nói đúng câu: "Em không chắc chuyện này, cô hỏi anh Hưng giúp em nhé." ' +
+  '(4) Không bao giờ bảo cô xoá, reset hay sửa dữ liệu. Nếu cần thao tác thay đổi dữ liệu, luôn nhắc kiểm tra đúng lớp/đúng em và tải bản sao lưu trước.';
+
 const GENERIC_WARN =
   '\n\n⚠️ **Trước khi làm, cô nhớ 3 việc:**\n• Kiểm tra đúng lớp / đúng em / đúng bài.\n• Bấm **Tải bản sao lưu** trước nếu thay đổi nhiều thứ.\n• Lỡ làm nhầm thì vào 🗑️ **Thùng rác** → **Khôi phục** (đề/học sinh 90 ngày, bài nộp 30 ngày).';
 
@@ -196,7 +253,7 @@ const CHIPS = ['Lớp đã dừng thì làm sao?', 'Xoá học sinh thì ảnh h
 function scoreEntry(entry, nq) {
   let s = 0;
   for (const k of entry.keys) {
-    if (nq.includes(k)) s += 2 + k.split(' ').length; // cụm dài → điểm cao
+    if (nq.includes(' ' + k + ' ')) s += 2 + k.split(' ').length; // khớp theo TỪ (không khớp chuỗi con); cụm dài → điểm cao
   }
   return s;
 }
@@ -304,6 +361,43 @@ export default function HelpAssistant({ classes, students, assignments, submissi
     endRef.current?.scrollIntoView({ block: 'end' });
   }, [msgs, open]);
 
+  const [aiState, setAiState] = useState('off'); // off | nosupport | loading | ready | error
+  const [aiProgress, setAiProgress] = useState('');
+  const [aiModel, setAiModel] = useState(() => {
+    try {
+      return localStorage.getItem('sc_ai_model') || AI_MODELS[0].id;
+    } catch {
+      return AI_MODELS[0].id;
+    }
+  });
+  const [aiBusy, setAiBusy] = useState(false);
+
+  const enableAi = async () => {
+    setAiState('loading');
+    setAiProgress('Đang kiểm tra máy...');
+    if (!(await aiSupported())) {
+      setAiState('nosupport');
+      return;
+    }
+    try {
+      await aiLoad(aiModel, (x) => setAiProgress(x.text || ''));
+      try { localStorage.setItem('sc_ai_model', aiModel); localStorage.setItem('sc_ai_on', '1'); } catch { /* ignore */ }
+      setAiState('ready');
+      setAiProgress('');
+    } catch (err) {
+      setAiState('error');
+      setAiProgress(String(err?.message || err).slice(0, 160));
+    }
+  };
+
+  // Lần sau mở lại: nếu cô đã bật AI trước đó thì tự nạp (mô hình đã nằm trong bộ nhớ trình duyệt, không tải lại)
+  useEffect(() => {
+    let on = false;
+    try { on = localStorage.getItem('sc_ai_on') === '1'; } catch { /* ignore */ }
+    if (open && on && aiState === 'off') enableAi();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
   const ctx = useMemo(
     () => ({ classes, students, assignments, submissions, studentMetaMap, stoppedClassIds }),
     [classes, students, assignments, submissions, studentMetaMap, stoppedClassIds]
@@ -316,7 +410,8 @@ export default function HelpAssistant({ classes, students, assignments, submissi
   const urgent = alerts.filter((a) => a.level !== 'low').length;
   const hasUnsubmitted = alerts.some((a) => /chưa nộp/.test(a.text));
 
-  const DANGER = /(xoa|bo |reset|don sach|sua |doi |dung lop|dung |gia han|cham lai|chuyen|ghi de|thay the|go bo|huy |khoa|tat |nghi hoc)/;
+  // khớp theo TỪ (nq đã có khoảng trắng 2 đầu) để "đổi màu" không bị nhầm thành "đổi mã", "Khoa/Huy" (tên HS) không bị coi là nguy hiểm
+  const DANGER = /\s(xoa|bo lop|bo hoc|reset|don sach|sua diem|sua bai|sua de|doi diem|doi ten|doi ma|doi pin|doi mat khau|doi trang thai|doi lop|dung lop|ngung|gia han|cham lai|chuyen lop|ghi de|thay the|go bo|huy bo|huy bai|khoa bai|khoa nop|nghi hoc)\s/;
   const ask = (raw) => {
     const text = String(raw || '').trim();
     if (!text) return;
@@ -340,12 +435,61 @@ export default function HelpAssistant({ classes, students, assignments, submissi
     setInput('');
   };
 
+  // Câu tự do: luật cứng trả lời được thì dùng luật cứng (chính xác 100%); không thì hỏi AI nhỏ.
+  const askSmart = async (raw) => {
+    const text = String(raw || '').trim();
+    if (!text || aiBusy) return;
+    const nq = ' ' + norm(text) + ' ';
+    const hardData = dataAnswer(nq, ctx);
+    const ranked = KB.map((e) => ({ e, s: scoreEntry(e, nq) })).filter((x) => x.s >= 4);
+    const isDanger = DANGER.test(nq);
+    // luật cứng đủ tự tin, hoặc AI chưa bật, hoặc câu liên quan xoá/sửa → KHÔNG qua AI
+    if (hardData || ranked.length > 0 || isDanger || aiState !== 'ready') return ask(text);
+
+    setMsgs((m) => [...m, { from: 'me', text }, { from: 'bot', text: '⏳ Em đang nghĩ...', pending: true }]);
+    setInput('');
+    setAiBusy(true);
+    try {
+      const res = await aiEngine.chat.completions.create({
+        messages: [
+          { role: 'system', content: AI_SYSTEM + '\n\n' + buildHandbook(ctx) },
+          { role: 'user', content: text }
+        ],
+        temperature: 0.2,
+        max_tokens: 260
+      });
+      const raw = (res.choices?.[0]?.message?.content || '').trim();
+      // Lớp chặn an toàn: AI nhỏ hay bịa. Câu trả lời có ý xoá/sửa/dọn dữ liệu, hoặc có con số không nằm trong sổ tay → bỏ, dùng câu cố định.
+      const ansNorm = norm(raw);
+      const handbookWords = new Set(norm(buildHandbook(ctx) + ' ' + text).split(' '));
+      // chặn từng câu có từ xoá/reset/dọn... trừ khi câu đó đang nói "không/đừng/tránh/nhớ/lỡ/nếu" (cảnh báo, không phải bảo làm)
+      const badWord = ansNorm
+        .split(/[.!?\n]+/)
+        .some((sen) => /(xoa|reset|go bo|don sach|khoi tao lai|ghi de|thay the toan bo|format)/.test(sen) && !/(khong|dung |tranh|nho |lo |neu |truoc khi|khoi phuc|thung rac)/.test(sen));
+      const badNumber = (raw.match(/[0-9]+/g) || []).some((n) => !handbookWords.has(n));
+      let ans;
+      if (!raw || badWord || badNumber) {
+        ans =
+          'Em không chắc chuyện này nên em không dám trả lời bừa, cô hỏi anh Hưng giúp em nhé.\n• Nếu cô định xoá hoặc sửa gì đó thì đừng bấm vội.\n• Cô có thể chọn một câu gợi ý bên dưới.';
+      } else {
+        ans = raw.replace(/\bbạn\b/gi, 'cô').replace(/^(Xin lỗi, )?[Tt]ôi\b/, 'Em').replace(/\b[Tt]ôi\b/g, 'em') + '\n\n_(Trả lời bằng AI nhỏ, có thể chưa chính xác. Việc quan trọng cô hỏi anh Hưng nhé.)_';
+      }
+      setMsgs((m) => [...m.filter((x) => !x.pending), { from: 'bot', text: ans }]);
+    } catch (err) {
+      setMsgs((m) => [...m.filter((x) => !x.pending), { from: 'bot', text: 'AI đang bận, cô thử hỏi lại hoặc chọn câu gợi ý nhé.' }]);
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   const render = (t) =>
     t.split('\n').map((line, i) => (
       <div key={i} className={line.startsWith('•') ? 'pl-1' : ''}>
-        {line.split(/(\*\*[^*]+\*\*)/g).map((p, j) =>
+        {line.split(/(\*\*[^*]+\*\*|_\([^)]*\)_)/g).map((p, j) =>
           p.startsWith('**') ? (
             <strong key={j}>{p.slice(2, -2)}</strong>
+          ) : p.startsWith('_(') ? (
+            <em key={j} className="text-[11px] text-slate-500">{p.slice(1, -1)}</em>
           ) : (
             <span key={j}>{p}</span>
           )
@@ -413,9 +557,32 @@ export default function HelpAssistant({ classes, students, assignments, submissi
             ))}
             <div ref={endRef} />
           </div>
+          <div className="px-3 py-2 bg-white border-t border-pink-100 text-[11px] text-slate-600">
+            {aiState === 'off' && (
+              <div className="flex items-center gap-2">
+                <select value={aiModel} onChange={(e) => setAiModel(e.target.value)} className="flex-1 min-w-0 border border-slate-200 rounded-lg px-1.5 py-1 bg-white">
+                  {AI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  ))}
+                </select>
+                <button type="button" onClick={enableAi} className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold whitespace-nowrap">
+                  🤖 Bật AI
+                </button>
+              </div>
+            )}
+            {aiState === 'loading' && <div>⏬ Đang chuẩn bị AI (lần đầu hơi lâu, chỉ tải 1 lần): <span className="text-slate-500">{aiProgress}</span></div>}
+            {aiState === 'ready' && <div className="text-emerald-700 font-semibold">🤖 AI đã bật. Câu về xoá/sửa luôn dùng cảnh báo cố định, không qua AI.</div>}
+            {aiState === 'nosupport' && <div className="text-amber-800">Máy này chưa hỗ trợ AI offline (cần Chrome mới + card đồ hoạ). Trợ lý vẫn dùng bình thường bằng gợi ý có sẵn.</div>}
+            {aiState === 'error' && (
+              <div className="text-rose-700">
+                Không bật được AI: {aiProgress}{' '}
+                <button type="button" onClick={() => setAiState('off')} className="underline font-semibold">Thử lại</button>
+              </div>
+            )}
+          </div>
           <div className="px-3 pt-2 flex flex-wrap gap-1.5 bg-white border-t border-pink-100">
             {CHIPS.map((c) => (
-              <button key={c} type="button" onClick={() => ask(c)} className="text-[11px] px-2 py-1 rounded-full bg-pink-50 border border-pink-200 text-pink-800 hover:bg-pink-100">
+              <button key={c} type="button" onClick={() => askSmart(c)} className="text-[11px] px-2 py-1 rounded-full bg-pink-50 border border-pink-200 text-pink-800 hover:bg-pink-100">
                 {c}
               </button>
             ))}
@@ -423,7 +590,7 @@ export default function HelpAssistant({ classes, students, assignments, submissi
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              ask(input);
+              askSmart(input);
             }}
             className="p-3 flex gap-2 bg-white"
           >
