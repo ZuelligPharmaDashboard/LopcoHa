@@ -39,7 +39,9 @@ import {
   Download,
   QrCode,
   ClipboardList,
-  Search
+  Search,
+  PauseCircle,
+  PlayCircle
 } from 'lucide-react';
 import {
   getSupabaseClient,
@@ -47,6 +49,7 @@ import {
   saveLocalConfig,
   hasEnvConfig
 } from './supabaseClient';
+import HelpAssistant from './HelpAssistant';
 import {
   extractRawContentFromFile,
   parseQuestionsFromExtractedContent,
@@ -4312,6 +4315,17 @@ export default function App() {
 
   // Hộp thoại xác nhận xóa an toàn
   const [confirmDialog, setConfirmDialog] = useState(null);
+  const [confirmTyped, setConfirmTyped] = useState('');
+  const [lastBackupAt, setLastBackupAt] = useState(() => {
+    try {
+      return Number(localStorage.getItem('sc_last_backup')) || 0;
+    } catch {
+      return 0;
+    }
+  });
+  useEffect(() => {
+    setConfirmTyped('');
+  }, [confirmDialog]);
 
   // Bộ lọc & Báo cáo giáo viên
   const [teacherTab, setTeacherTab] = useState('overview');
@@ -4760,12 +4774,115 @@ export default function App() {
     }
   };
 
+  // Tải toàn bộ dữ liệu (5 bảng) về máy thành 1 file JSON — bản sao lưu ngoài Supabase
+  const [isBackingUp, setIsBackingUp] = useState(false);
+  const handleDownloadBackup = async () => {
+    if (!supabase || isBackingUp) return;
+    setIsBackingUp(true);
+    try {
+      const tables = ['classes', 'students', 'assignments', 'submissions', 'announcements'];
+      const data = {};
+      for (const t of tables) {
+        const rows = [];
+        const PAGE = 1000; // Supabase API trả tối đa ~1000 dòng/lần → lấy theo trang
+        for (let from = 0; ; from += PAGE) {
+          const { data: part, error } = await supabase
+            .from(t)
+            .select('*')
+            .order('id', { ascending: true }) // chỉ sort theo id: có ở mọi bảng (submissions không có created_at)
+            .range(from, from + PAGE - 1);
+          if (error) throw new Error(`${t}: ${error.message}`);
+          rows.push(...(part || []));
+          if (!part || part.length < PAGE) break;
+        }
+        data[t] = rows;
+      }
+      const counts = Object.fromEntries(tables.map((t) => [t, data[t].length]));
+      const payload = {
+        app: 'lop-co-ha',
+        format: 1,
+        exportedAt: new Date().toISOString(),
+        counts,
+        data
+      };
+      const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      const name = `lop-co-ha-backup-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}.json`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      try {
+        localStorage.setItem('sc_last_backup', String(Date.now()));
+        setLastBackupAt(Date.now());
+      } catch {
+        // ignore
+      }
+      notify(
+        `Đã tải bản sao lưu: ${counts.students} học sinh, ${counts.assignments} đề, ${counts.submissions} bài nộp.`
+      );
+    } catch (err) {
+      notify('Không tải được bản sao lưu: ' + err.message, 'error');
+    } finally {
+      setIsBackingUp(false);
+    }
+  };
+
+  // Thùng rác: đọc/khôi phục mục đã xóa qua 2 hàm database trash_list / trash_restore (protect.sql)
+  const [trashItems, setTrashItems] = useState(null); // null = chưa tải, 'missing' = chưa cài protect.sql
+  const [trashBusy, setTrashBusy] = useState(false);
+  const loadTrash = useCallback(async () => {
+    if (!supabase) return;
+    setTrashBusy(true);
+    try {
+      const { data, error } = await supabase.rpc('trash_list', { p_limit: 300 });
+      if (error) {
+        setTrashItems(/trash_list|function|schema cache|404/i.test(error.message || '') ? 'missing' : []);
+        if (!/trash_list|function|schema cache|404/i.test(error.message || '')) notify('Không tải được thùng rác: ' + error.message, 'error');
+      } else {
+        setTrashItems(data || []);
+      }
+    } finally {
+      setTrashBusy(false);
+    }
+  }, [supabase, notify]);
+
+  const handleTrashRestore = async (item) => {
+    if (!supabase || trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const { data, error } = await supabase.rpc('trash_restore', { p_archive_id: item.archive_id });
+      if (error) {
+        notify('Khôi phục lỗi: ' + error.message, 'error');
+      } else if (String(data || '').startsWith('OK')) {
+        notify(`Đã khôi phục "${item.label}" ${String(data).slice(2).trim()}`.trim());
+        await fetchAllData();
+      } else {
+        notify(String(data || 'Không khôi phục được.'), 'error');
+      }
+    } finally {
+      setTrashBusy(false);
+      loadTrash();
+    }
+  };
+
+  useEffect(() => {
+    if (role === 'teacher' && teacherTab === 'trash') loadTrash();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [role, teacherTab]);
+
   // Các hàm Xóa có hộp thoại xác nhận an toàn
   const requestDeleteAssignment = (asg) => {
     setConfirmDialog({
       title: 'Xác nhận xóa bài tập',
       message: `Anh có chắc chắn muốn xóa bài "${asg.title}" và toàn bộ lượt nộp liên quan không? Thao tác này không thể hoàn tác.`,
       confirmText: 'Xóa bài tập',
+      requireWord: 'XOA',
       onConfirm: async () => {
         await supabase.from('submissions').delete().eq('assignment_id', asg.id);
         const { error } = await supabase.from('assignments').delete().eq('id', asg.id);
@@ -4773,6 +4890,70 @@ export default function App() {
         else {
           notify(`Đã xóa bài tập "${asg.title}"!`);
           fetchAllData();
+        }
+      }
+    });
+  };
+
+  // Lớp đã dừng: lưu cờ trong classCfg, học sinh chuyển "Nghỉ học". KHÔNG xoá dữ liệu, mở lại được.
+  const stoppedClassIds = useMemo(
+    () => new Set(Object.entries(classMeta.classCfg || {}).filter(([, c]) => c && c.stopped).map(([id]) => id)),
+    [classMeta.classCfg]
+  );
+
+  const requestStopClass = (cls) => {
+    const stuInClass = students.filter((s) => s.class_id === cls.id);
+    const toStop = stuInClass.filter((s) => (studentMetaMap[s.id]?.status || 'active') === 'active');
+    setConfirmDialog({
+      title: `Dừng lớp ${cls.name}?`,
+      message: `Lớp "${cls.name}" sẽ được đánh dấu "đã dừng" và ${toStop.length} học sinh đang học chuyển sang "Nghỉ học". KHÔNG xoá bài tập, điểm hay bài nộp nào. Muốn mở lại chỉ cần bấm "Mở lại lớp".`,
+      confirmText: 'Dừng lớp',
+      onConfirm: async () => {
+        try {
+          const nextMap = { ...studentMetaMap };
+          toStop.forEach((s) => {
+            nextMap[s.id] = { ...(nextMap[s.id] || {}), status: 'inactive', note: nextMap[s.id]?.note || 'Lớp đã dừng' };
+          });
+          if (toStop.length) await persistStudentMetaMap(nextMap);
+          updateClassMeta('classCfg', cls.id, (prev) => ({
+            ...prev,
+            stopped: true,
+            stoppedAt: new Date().toISOString(),
+            stoppedStudentIds: toStop.map((s) => s.id)
+          }));
+          setSelectedClassId('all');
+          notify(`Đã dừng lớp ${cls.name}. Dữ liệu vẫn còn nguyên.`);
+        } catch (err) {
+          notify('Lỗi dừng lớp: ' + err.message, 'error');
+        }
+      }
+    });
+  };
+
+  const requestResumeClass = (cls) => {
+    const ids = (classMeta.classCfg?.[cls.id]?.stoppedStudentIds || []).filter((id) => studentMetaMap[id]);
+    setConfirmDialog({
+      title: `Mở lại lớp ${cls.name}?`,
+      message: `Lớp được mở lại và ${ids.length} học sinh đã chuyển nghỉ lúc dừng lớp sẽ về "Đang học".`,
+      confirmText: 'Mở lại lớp',
+      onConfirm: async () => {
+        try {
+          const nextMap = { ...studentMetaMap };
+          ids.forEach((id) => {
+            nextMap[id] = { ...nextMap[id], status: 'active' };
+            if (nextMap[id].note === 'Lớp đã dừng') nextMap[id].note = '';
+          });
+          if (ids.length) await persistStudentMetaMap(nextMap);
+          updateClassMeta('classCfg', cls.id, (prev) => {
+            const n = { ...prev };
+            delete n.stopped;
+            delete n.stoppedAt;
+            delete n.stoppedStudentIds;
+            return n;
+          });
+          notify(`Đã mở lại lớp ${cls.name}.`);
+        } catch (err) {
+          notify('Lỗi mở lại lớp: ' + err.message, 'error');
         }
       }
     });
@@ -4842,6 +5023,7 @@ export default function App() {
       title: 'Xóa lượt nộp & cho học sinh làm lại?',
       message: `Xóa lượt nộp của ${studentName || sub.student_code}? Em ấy sẽ làm lại bài từ đầu. (Nếu chỉ bị chấm sai do đáp án, anh dùng nút "Chấm lại" thay vì xóa.)`,
       confirmText: 'Xóa & cho làm lại',
+      requireWord: 'XOA',
       onConfirm: async () => {
         const { error } = await supabase.from('submissions').delete().eq('id', sub.id);
         if (error) notify(error.message, 'error');
@@ -4859,6 +5041,7 @@ export default function App() {
       title: 'Xóa tài khoản học sinh test?',
       message: `Xóa vĩnh viễn "${stu.full_name}" (${stu.student_code}) khỏi hệ thống? (Lưu ý: Nếu là học sinh thật đã nghỉ học, anh nên đổi trạng thái sang "Nghỉ học" để giữ lại lịch sử điểm nhé!)`,
       confirmText: 'Xóa vĩnh viễn',
+      requireWord: 'XOA',
       onConfirm: async () => {
         await supabase.from('submissions').delete().eq('student_id', stu.id);
         const { error } = await supabase.from('students').delete().eq('id', stu.id);
@@ -4871,24 +5054,6 @@ export default function App() {
     });
   };
 
-  const requestClearAllTestData = () => {
-    setConfirmDialog({
-      title: 'Dọn sạch toàn bộ bài tập & bài nộp test?',
-      message:
-        'Hệ thống sẽ xóa toàn bộ Bài tập, Bài nộp và Thông báo hiện có, nhưng GIỮ NGUYÊN danh sách Lớp học và Tài khoản Học sinh. Anh chắc chắn muốn dọn sạch chứ?',
-      confirmText: 'Dọn sạch bài test',
-      onConfirm: async () => {
-        await supabase.from('submissions').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-        await supabase.from('assignments').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-        await supabase
-          .from('announcements')
-          .delete()
-          .not('message', 'like', '__SC_%');
-        notify('Đã dọn sạch toàn bộ bài tập & bài nộp test!');
-        fetchAllData();
-      }
-    });
-  };
 
   // Xử lý khi Giáo viên tải file Word (.docx) / PDF (.pdf) / Text lên
   const handleTeacherFileUpload = async (e) => {
@@ -6751,6 +6916,47 @@ export default function App() {
     localStorage.setItem('sc_dismissed_anns', JSON.stringify(next));
   };
 
+  // Nhắc học sinh chưa nộp bài (mọi lớp đang chạy) — luôn hỏi lại trước khi gửi
+  const requestRemindUnsubmitted = () => {
+    const subSet = new Set(submissions.map((x) => `${x.student_id}|${x.assignment_id}`));
+    const rows = [];
+    students.forEach((stu) => {
+      if ((studentMetaMap[stu.id]?.status || 'active') !== 'active' || stoppedClassIds.has(stu.class_id)) return;
+      const missing = assignments.filter(
+        (a) =>
+          !a.is_remedial &&
+          (a.target_student_id ? a.target_student_id === stu.id : !a.class_id || a.class_id === stu.class_id) &&
+          !subSet.has(`${stu.id}|${a.id}`)
+      );
+      if (missing.length) {
+        rows.push({
+          target_student_id: stu.id,
+          message: `Nhắc nhở: Em ${stu.full_name} còn ${missing.length} bài chưa nộp (${missing
+            .slice(0, 2)
+            .map((m) => m.title)
+            .join(', ')}). Em tranh thủ hoàn thành sớm nhé!`
+        });
+      }
+    });
+    if (!rows.length) {
+      notify('Tất cả học sinh đang học đều đã nộp đủ bài!');
+      return;
+    }
+    setConfirmDialog({
+      title: `Gửi nhắc ${rows.length} học sinh?`,
+      message: `Mỗi em chưa nộp đủ bài sẽ nhận 1 thông báo nhắc trong cổng học sinh (${rows.length} em, chỉ em đang học ở lớp còn chạy). Không xoá hay sửa gì. Bấm 2 lần sẽ gửi 2 thông báo.`,
+      confirmText: 'Gửi nhắc',
+      onConfirm: async () => {
+        const { error } = await supabase.from('announcements').insert(rows);
+        if (error) notify(error.message, 'error');
+        else {
+          notify(`Đã gửi nhắc tới ${rows.length} học sinh!`);
+          fetchAllData();
+        }
+      }
+    });
+  };
+
   const handleRemindAllUnsubmitted = async () => {
     if (!supabase) return;
     const classAsgs = assignments.filter(
@@ -6820,6 +7026,20 @@ export default function App() {
       )}
 
       {/* HỘP THOẠI XÁC NHẬN XÓA AN TOÀN */}
+      {role === 'teacher' && dataReady && (
+        <HelpAssistant
+          classes={classes}
+          students={students}
+          assignments={assignments}
+          submissions={submissions}
+          studentMetaMap={studentMetaMap}
+          stoppedClassIds={stoppedClassIds}
+          lastBackupAt={lastBackupAt}
+          weakPasscode={TEACHER_PASSCODE === '2026'}
+          onRemindUnsubmitted={requestRemindUnsubmitted}
+        />
+      )}
+
       {confirmDialog && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
@@ -6832,6 +7052,22 @@ export default function App() {
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">{confirmDialog.message}</p>
               </div>
             </div>
+            {confirmDialog.requireWord && (
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Để xóa, gõ chữ <span className="font-mono font-extrabold text-rose-600">{confirmDialog.requireWord}</span> vào ô bên dưới:
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  autoComplete="off"
+                  value={confirmTyped}
+                  onChange={(e) => setConfirmTyped(e.target.value)}
+                  placeholder={confirmDialog.requireWord}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-xl outline-none focus:ring-2 focus:ring-rose-400"
+                />
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -6842,12 +7078,16 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={
+                  Boolean(confirmDialog.requireWord) &&
+                  confirmTyped.trim().toUpperCase() !== String(confirmDialog.requireWord).toUpperCase()
+                }
                 onClick={async () => {
                   const fn = confirmDialog.onConfirm;
                   setConfirmDialog(null);
                   await fn();
                 }}
-                className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white shadow-sm"
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed text-white shadow-sm"
               >
                 {confirmDialog.confirmText || 'Xác nhận xóa'}
               </button>
@@ -6901,6 +7141,33 @@ export default function App() {
                 <span>+ Cấp ID Học sinh mới</span>
               </button>
             )}
+
+            {supabase && role === 'teacher' && (() => {
+              const days = lastBackupAt ? Math.floor((Date.now() - lastBackupAt) / 86400000) : null;
+              const stale = days === null || days >= 7;
+              return (
+                <button
+                  type="button"
+                  onClick={handleDownloadBackup}
+                  disabled={isBackingUp}
+                  title={
+                    days === null
+                      ? 'Chưa từng sao lưu — bấm để tải toàn bộ dữ liệu về máy'
+                      : `Sao lưu gần nhất: ${days === 0 ? 'hôm nay' : days + ' ngày trước'}`
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition disabled:opacity-60 ${
+                    stale
+                      ? 'border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-800'
+                      : 'border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">
+                    {isBackingUp ? 'Đang tải...' : stale ? 'Tải bản sao lưu (nên làm tuần này)' : 'Đã sao lưu ✓'}
+                  </span>
+                </button>
+              );
+            })()}
 
             {supabase && (
               <button
@@ -7405,6 +7672,16 @@ export default function App() {
               >
                 4. Điểm danh & Học phí
               </button>
+              <button
+                onClick={() => setTeacherTab('trash')}
+                className={`px-3.5 py-2 rounded-xl text-sm font-semibold transition ${
+                  teacherTab === 'trash'
+                    ? 'bg-pink-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                🗑️ Thùng rác
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -7431,11 +7708,31 @@ export default function App() {
                   <option value="all">Tất cả các lớp ({classes.length})</option>
                   {classes.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.name} ({c.group_name})
+                      {c.name} ({c.group_name}){stoppedClassIds.has(c.id) ? ' — đã dừng' : ''}
                     </option>
                   ))}
                 </select>
               </div>
+
+              {selectedClassId !== 'all' && classes.find((c) => c.id === selectedClassId) && (() => {
+                const cls = classes.find((c) => c.id === selectedClassId);
+                const stopped = stoppedClassIds.has(cls.id);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => (stopped ? requestResumeClass(cls) : requestStopClass(cls))}
+                    title={stopped ? 'Mở lại lớp đã dừng' : 'Đánh dấu lớp đã dừng (không xoá dữ liệu)'}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border transition ${
+                      stopped
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                        : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                    }`}
+                  >
+                    {stopped ? <PlayCircle className="w-4 h-4" /> : <PauseCircle className="w-4 h-4" />}
+                    <span>{stopped ? 'Mở lại lớp' : 'Dừng lớp'}</span>
+                  </button>
+                );
+              })()}
             </div>
           </div>
 
@@ -8788,6 +9085,74 @@ export default function App() {
             />
           )}
 
+          {/* TAB: THÙNG RÁC — khôi phục đề / bài nộp / học sinh đã xóa nhầm */}
+          {teacherTab === 'trash' && (
+            <div className="bg-white p-5 rounded-3xl border border-pink-200/80 shadow-sm shadow-pink-100/40 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-bold text-slate-900">🗑️ Thùng rác</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Đề, học sinh, bài nộp vừa xóa nằm ở đây 90 ngày (bài nộp 30 ngày). Bấm “Khôi phục” để lấy lại.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={loadTrash}
+                  disabled={trashBusy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${trashBusy ? 'animate-spin' : ''}`} />
+                  Tải lại
+                </button>
+              </div>
+
+              {trashItems === 'missing' && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+                  Thùng rác chưa được bật trên database. Anh Hưng cần chạy file <b>protect.sql</b> một lần trong Supabase → SQL Editor.
+                </div>
+              )}
+
+              {Array.isArray(trashItems) && trashItems.length === 0 && (
+                <div className="p-6 text-center text-sm text-slate-500">Thùng rác đang trống. Chưa có gì bị xóa.</div>
+              )}
+
+              {Array.isArray(trashItems) && trashItems.length > 0 && (
+                <ul className="divide-y divide-slate-100 border border-slate-100 rounded-2xl overflow-hidden">
+                  {trashItems.map((it) => {
+                    const kind =
+                      it.table_name === 'assignments'
+                        ? ['Đề', 'bg-pink-100 text-pink-700']
+                        : it.table_name === 'students'
+                        ? ['Học sinh', 'bg-sky-100 text-sky-700']
+                        : it.table_name === 'classes'
+                        ? ['Lớp', 'bg-violet-100 text-violet-700']
+                        : ['Bài nộp', 'bg-emerald-100 text-emerald-700'];
+                    return (
+                      <li key={it.archive_id} className="flex flex-wrap items-center gap-3 px-4 py-3 bg-white">
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${kind[1]}`}>{kind[0]}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-semibold text-slate-900 truncate">{it.label}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {it.detail ? `${it.detail} · ` : ''}xóa lúc{' '}
+                            {new Date(it.archived_at).toLocaleString('vi-VN', { hour12: false })}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={trashBusy}
+                          onClick={() => handleTrashRestore(it)}
+                          className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold"
+                        >
+                          Khôi phục
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
+
           {/* TAB 3: HỌC PHÍ & LỊCH HỌC CỐ ĐỊNH THEO LỚP */}
           {teacherTab === 'students' && (
             <ClassBillingSettingsCard
@@ -8891,16 +9256,6 @@ export default function App() {
                   </button>
                 </form>
 
-                <div className="pt-3 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={requestClearAllTestData}
-                    className="w-full py-2 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 text-xs font-semibold flex items-center justify-center gap-1.5"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Dọn sạch toàn bộ bài tập & bài nộp test</span>
-                  </button>
-                </div>
               </div>
 
               <div className="lg:col-span-3 bg-white p-5 rounded-3xl border border-pink-200/80 shadow-sm shadow-pink-100/40">
